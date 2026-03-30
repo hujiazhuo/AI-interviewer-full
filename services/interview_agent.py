@@ -441,8 +441,8 @@ async def _retrieve_context_advanced(
             trace.append(f"💡 发现简历中的 {show_key} 亮点，正在检索底层原理...")
 
         query = _seed_query(job_role=job_role, stage=stage, resume_data=resume_data, last_user_answer=last_user_answer)
-        rw = await rag_rewrite.rewrite_query(query=query, job_role=job_role, keywords=kws)
-        rewrites = rw.get("rewrites") or [query]
+        # 用规则生成 3 条改写词，不调 LLM，省掉 1 次 API 调用
+        rewrites = rag_rewrite._fallback_rewrites(query, job_role, kws)
         retrieval["rewrites"] = rewrites
 
         merged: dict[str, dict] = {}
@@ -578,10 +578,18 @@ async def _check_stage(state: InterviewState) -> InterviewState:
 
 
 async def _generate_question(state: InterviewState) -> InterviewState:
-    # 不再使用 ChromaDB 检索，直接用纯 LLM 生成问题
-    state["retrieved_context"] = []
-    state["trace"] = []
-    state["retrieval"] = {}
+    # 启用知识库检索，获取上下文
+    retrieval_result = await _retrieve_context_advanced(
+        job_role=state["job_role"],
+        stage=state["stage"],
+        resume_data=state.get("resume_data", {}),
+        last_user_answer=state.get("last_user_answer", ""),
+        knowledge_scope=state.get("knowledge_scope", ""),
+        question_policy=state.get("question_policy"),
+    )
+    state["retrieved_context"] = retrieval_result.get("context", [])
+    state["trace"] = retrieval_result.get("trace", [])
+    state["retrieval"] = retrieval_result.get("retrieval", {})
 
     template = ChatPromptTemplate.from_messages(
         [
@@ -598,7 +606,7 @@ async def _generate_question(state: InterviewState) -> InterviewState:
         history=state.get("history", [])[-6:],
         last_user_answer=state.get("last_user_answer", ""),
         is_vague=state.get("is_vague", False),
-        retrieved_context=[],
+        retrieved_context=state["retrieved_context"],
     )
     prompt_messages = [{"role": _map_role(m.type), "content": m.content} for m in messages]
 

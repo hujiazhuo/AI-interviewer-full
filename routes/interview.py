@@ -1,10 +1,12 @@
 import asyncio
+import os
 import uuid
 from threading import Thread
 from urllib.parse import parse_qs
 
 from services import store
 from services import rag_evolve
+from services.rag_evolve import writeback_llm_question
 from services.interview_agent import (
     analyze_interview_report,
     closing_summary,
@@ -41,7 +43,7 @@ def _build_checkpoint_message(feedback: str, answered_round: int) -> str:
     fb = (feedback or "").strip()
     if not fb:
         fb = "评价：你本阶段整体表现稳定，建议继续保持结构化表达。"
-    # 防止点评文案中夹带“下一题”导致前端误判为继续提问
+    # 防止点评文案中夹带"下一题"导致前端误判为继续提问
     cleaned_lines = []
     for raw in fb.splitlines():
         line = raw.strip()
@@ -56,34 +58,34 @@ def _build_checkpoint_message(feedback: str, answered_round: int) -> str:
     return (
         f"{fb}\n"
         f"你已完成第{max(1, int(answered_round or 1))}题。"
-        "请在下方按钮中选择“继续问答”或“结束面试”。"
+        '请在下方按钮中选择"继续问答"或"结束面试"。'
     )
 
 
 def _normalize_continue_question(text: str) -> str:
-    raw = (text or “”).strip()
+    raw = (text or "").strip()
     if not raw:
-        return “请说明你做过的一个复杂故障排查案例，并给出关键证据与结果。”
+        return "请说明你做过的一个复杂故障排查案例，并给出关键证据与结果。"
 
-    # 优先提取”下一题：”后的题干
-    if “下一题：” in raw:
-        candidate = raw.split(“下一题：”)[-1].strip()
+    # 优先提取"下一题："后的题干
+    if "下一题：" in raw:
+        candidate = raw.split("下一题：")[-1].strip()
         # 清理可能残留的前缀
-        for prefix in [“问题：”, “第11题：”, “第十一题：”, “请回答：”]:
+        for prefix in ["问题：", "第11题：", "第十一题：", "请回答："]:
             if candidate.startswith(prefix):
                 candidate = candidate[len(prefix) :].strip()
         return candidate
 
-    # “第一个问题：” 格式（首轮）
-    if “第一个问题：” in raw:
-        candidate = raw.split(“第一个问题：”)[-1].strip()
-        for prefix in [“问题：”, “请回答：”]:
+    # "第一个问题：" 格式（首轮）
+    if "第一个问题：" in raw:
+        candidate = raw.split("第一个问题：")[-1].strip()
+        for prefix in ["问题：", "请回答："]:
             if candidate.startswith(prefix):
                 candidate = candidate[len(prefix) :].strip()
         return candidate
 
     # 无法解析时返回默认题
-    return “请说明你做过的一个复杂故障排查案例，并给出关键证据与结果。”
+    return "请说明你做过的一个复杂故障排查案例，并给出关键证据与结果。"
 
 
 def _extract_review_text(text: str, default_hint: str = "") -> str:
@@ -126,6 +128,18 @@ def _latest_ai_message(messages: list[dict]) -> str:
             if text:
                 return text
     return "本次面试已到阶段节点。你可以选择结束面试或继续问答。"
+
+
+def _extract_last_question(messages: list[dict]) -> str:
+    """提取倒数第二条 AI 消息（用户最新回答之前的那个问题）"""
+    ai_messages = []
+    for m in reversed(messages or []):
+        role = str(m.get("role", "")).lower()
+        if role in ["ai", "assistant"]:
+            ai_messages.append(str(m.get("content", "")).strip())
+        elif role in ["user", "human"]:
+            break
+    return ai_messages[1] if len(ai_messages) > 1 else (ai_messages[0] if ai_messages else "")
 
 
 def _checkpoint_payload(session: dict, prompt: str) -> dict:
@@ -260,7 +274,7 @@ def _handle_decision(user, session, session_id: str, decision: str, body: dict |
 
     return 200, ok(
         {
-            # 与文档对齐：continue 后 currentRound 指向“下一题轮次”
+            # 与文档对齐：continue 后 currentRound 指向"下一题轮次"
             "currentRound": next_round,
             "current_round": next_round,
             "round": next_round,
@@ -330,6 +344,7 @@ def start(user, body):
         "knowledge_scope": knowledge_scope,
         "asked_questions": (asked_questions + [question])[-20:],
         "messages": [{"role": "ai", "content": question, "ts": now_iso()}],
+        "llm_ref_answer": first.get("llm_ref_answer") or "",
         "createdAt": now_iso(),
         "updatedAt": now_iso(),
     }
@@ -384,6 +399,22 @@ def answer(user, body):
     if not isinstance(asked_questions, list):
         asked_questions = list(session.get("asked_questions") or [])
 
+    # ===== LLM 出题写回：当上一题有 llm_ref_answer 时，写回 Q&A 到增量知识库 =====
+    pending_ref_answer = session.get("llm_ref_answer") or ""
+    if pending_ref_answer:
+        last_q = _extract_last_question(messages[:-1])  # 不含刚追加的用户回答
+        if last_q:
+            evo_result = writeback_llm_question(
+                job_role=session.get("job_role", "通用技术岗"),
+                question=last_q,
+                llm_ref_answer=pending_ref_answer,
+                user_answer=answer_text,
+                knowledge_scope=knowledge_scope,
+            )
+            if evo_result.get("written"):
+                print(f"[writeback] Q&A 已写回: {last_q[:50]}... fingerprint={evo_result.get('fingerprint')}")
+    # ===== 写回结束 =====
+
     current_round = int(session.get("currentRound") or 1)
     next_round = current_round + 1
     total = int(session.get("totalRounds") or 10)
@@ -409,6 +440,7 @@ def answer(user, body):
                 "currentRound": current_round,
                 "status": "active",
                 "decision_pending": True,
+                "llm_ref_answer": "",
             },
         )
         return 200, ok(
@@ -475,12 +507,13 @@ def answer(user, body):
             "knowledge_scope": knowledge_scope,
             "asked_questions": asked_questions,
             "status": "active",
+            "llm_ref_answer": result.get("llm_ref_answer") or "",
         },
     )
 
     return 200, ok(
         {
-            # currentRound/round 表示“已完成回答的轮次”
+            # currentRound/round 表示"已完成回答的轮次"
             "currentRound": current_round,
             "round": current_round,
             "totalRounds": total,
@@ -851,3 +884,94 @@ def delete_record(user, report_id: str = "", query: str = "", body=None):
         return 404, err(4040, "记录不存在")
 
     return 200, ok({"id": rid, "deleted": True})
+
+
+# ==================== 语音模式接口 ====================
+# TODO: 正式上线前替换为真实的阿里云 ASR/TTS Key
+ALIYUN_ASR_KEY = os.getenv("ALIYUN_ASR_KEY", "")
+ALIYUN_TTS_KEY = os.getenv("ALIYUN_TTS_KEY", "")
+ALIYUN_TTS_APPKEY = os.getenv("ALIYUN_TTS_APPKEY", "")
+
+
+def _mock_stt(audio_base64: str) -> str:
+    """
+    模拟 STT（语音转文字）。
+    后续替换为阿里云 ASR 真实调用。
+    返回用户说的文字内容。
+    """
+    # 占位：真实接入时替换为阿里云 ASR API 调用
+    # 阿里云 ASR API 参考：
+    # POST https://nls-gateway.cn-shanghai.aliyuncs.com/stream/v1/asr
+    # headers: Content-Type: audio/pcm;sample_rate=16000
+    # body: binary audio data
+    # 返回: {"result": "用户说的文字"}
+    return ""
+
+
+def _mock_tts(text: str) -> str:
+    """
+    模拟 TTS（文字转语音）。
+    后续替换为阿里云 TTS 真实调用，返回音频 URL 或 base64。
+    目前返回空字符串，前端收到空 audio 时降级为纯文字播报。
+    """
+    # 占位：真实接入时替换为阿里云 TTS API 调用
+    # 阿里云 TTS API 参考：
+    # POST https://nls-gateway.cn-shanghai.aliyuncs.com/stream/v1/tts
+    # body: {"text": text, "voice": "xiaoyun", "format": "mp3", "sample_rate": 16000}
+    # 返回: binary audio
+    return ""
+
+
+def voice_start(user, body):
+    """
+    启动语音模式面试，复用文字版 start 逻辑，
+    额外返回 question_audio（Mock TTS 音频）。
+    """
+    # 复用现有 start 逻辑，只在返回字段上追加 audio
+    status, payload = start(user, body)
+    if status != 200:
+        return status, payload
+
+    question_text = payload.get("question") or payload.get("firstQuestion") or ""
+    audio_url = _mock_tts(question_text)
+
+    payload["question_audio"] = audio_url  # 空字符串表示暂无音频，前端降级纯文字
+    return status, payload
+
+
+def voice_answer(user, body):
+    """
+    接收用户语音，STT → LLM 处理 → TTS 播报 → 返回下一题文字+音频。
+    复用文字版 answer 逻辑，输入输出加语音转换层。
+    """
+    session_id = (body.get("sessionId") or body.get("session_id") or "").strip()
+    audio_base64 = (body.get("audio_base64") or body.get("audio") or "").strip()
+
+    # STT：语音转文字
+    voice_text = _mock_stt(audio_base64) if audio_base64 else ""
+
+    # 复用文字版 answer 逻辑
+    body_for_text = dict(body)
+    if voice_text:
+        body_for_text["answer"] = voice_text
+    else:
+        body_for_text["answer"] = body.get("answer_text") or body.get("text") or "（未识别到语音）"
+
+    status, payload = answer(user, body_for_text)
+    if status != 200:
+        return status, payload
+
+    # TTS：把面试官的回复转成语音
+    reply_text = (
+        payload.get("nextQuestion")
+        or payload.get("question")
+        or payload.get("review")
+        or payload.get("message")
+        or ""
+    )
+    audio_url = _mock_tts(reply_text)
+    payload["reply_audio"] = audio_url
+    payload["reply_text"] = reply_text
+    payload["voice_text"] = voice_text  # 回传识别出的用户文字，方便调试
+
+    return status, payload

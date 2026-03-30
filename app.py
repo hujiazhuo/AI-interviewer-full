@@ -114,6 +114,24 @@ class ApiHandler(BaseHTTPRequestHandler):
             self._send_json(payload, status)
             return
 
+        if path == f"{BASE_PATH}/interview/voice/start":
+            user = self._require_auth()
+            if not user:
+                self._send_json(err(4010, "未登录或 token 失效"), status=401)
+                return
+            status, payload = interview.voice_start(user, body)
+            self._send_json(payload, status)
+            return
+
+        if path == f"{BASE_PATH}/interview/voice/answer":
+            user = self._require_auth()
+            if not user:
+                self._send_json(err(4010, "未登录或 token 失效"), status=401)
+                return
+            status, payload = interview.voice_answer(user, body)
+            self._send_json(payload, status)
+            return
+
         if path == f"{BASE_PATH}/interview/end":
             user = self._require_auth()
             if not user:

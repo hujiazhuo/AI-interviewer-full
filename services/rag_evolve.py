@@ -81,7 +81,7 @@ def writeback_web_learning(
 
     src_title = str(src.get("title") or "")
     src_url = str(src.get("url") or "")
-    src_content = str(src.get("content") or "")[:260]
+    src_content = str(src.get("content", ""))[:260]
 
     fingerprint = hashlib.sha1(f"{question}|{answer}".encode("utf-8")).hexdigest()[:12]
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -123,5 +123,79 @@ def writeback_web_learning(
         "file": target.as_posix(),
         "fingerprint": fingerprint,
         "lowConfidence": low_confidence,
+        "ingest": ingest,
+    }
+
+
+def writeback_llm_question(
+    job_role: str,
+    question: str,
+    llm_ref_answer: str,
+    user_answer: str = "",
+    knowledge_scope: str = "",
+) -> dict:
+    """
+    当面试官出题不是从知识库而是纯 LLM 生成时，触发写回。
+    写入问题 + DeepSeek 参考答案 + 用户实际回答。
+    """
+    if not WRITEBACK_ON_WEB_MODE:
+        return {"written": False, "reason": "disabled"}
+
+    target = _resolve_evolution_file()
+
+    if not question:
+        return {"written": False, "reason": "empty_question"}
+
+    # 构建答案：优先用用户实际回答，次选用 LLM 参考答案
+    user_ans = (user_answer or "").strip()
+    ref_ans = (llm_ref_answer or "").strip()
+
+    if user_ans and ref_ans:
+        final_answer = f"候选人回答：{user_ans}\n\n【参考答案】{ref_ans}"
+    elif user_ans:
+        final_answer = f"候选人回答：{user_ans}"
+    elif ref_ans:
+        final_answer = f"【参考答案】{ref_ans}"
+    else:
+        final_answer = "候选人未回答"
+
+    fingerprint = hashlib.sha1(f"{question}|{final_answer}".encode("utf-8")).hexdigest()[:12]
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    scope_txt = (knowledge_scope or "general").strip() or "general"
+
+    block = (
+        "\n\n## 自动进化补充（LLM出题）\n"
+        f"- 时间：{now}\n"
+        f"- 岗位：{job_role}\n"
+        f"- 知识范围：{scope_txt}\n"
+        f"- 指纹：{fingerprint}\n\n"
+        f"### 问题\n{question}\n\n"
+        f"### 参考答案\n{final_answer}\n"
+    )
+
+    old_text = target.read_text(encoding="utf-8") if target.exists() else ""
+
+    if not old_text.strip():
+        old_text = (
+            "# Evolution Knowledge Base\n\n"
+            "该文件用于记录联网检索后的增量学习内容，避免污染原始岗位题库。\n"
+        )
+
+    backup = old_text
+    with open(target, "w", encoding="utf-8") as f:
+        f.write(old_text.rstrip() + block)
+
+    try:
+        ingest = rag_kb.ingest_paths([target.as_posix()])
+    except Exception:
+        with open(target, "w", encoding="utf-8") as f:
+            f.write(backup)
+        return {"written": False, "reason": "ingest_failed_rollback", "file": target.as_posix()}
+
+    return {
+        "written": True,
+        "file": target.as_posix(),
+        "fingerprint": fingerprint,
+        "lowConfidence": False,
         "ingest": ingest,
     }
