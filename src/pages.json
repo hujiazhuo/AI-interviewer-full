@@ -42,6 +42,13 @@
 			}
 		},
 		{
+			"path": "pages/interview/interview_voice",
+			"style": {
+				"navigationBarTitleText": "语音面试",
+				"navigationStyle": "custom"
+			}
+		},
+		{
 			"path": "pages/interview/records",
 			"style": {
 				"navigationBarTitleText": "评分记录",

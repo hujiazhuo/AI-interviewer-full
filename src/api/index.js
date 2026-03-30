@@ -200,3 +200,13 @@ export async function deleteInterviewRecordApi(id) {
 
   throw lastError || new Error('删除评分记录失败')
 }
+
+// ==================== 语音模式接口 ====================
+
+export function startVoiceInterviewApi(data) {
+  return request('/interview/voice/start', { method: 'POST', data, auth: true })
+}
+
+export function answerVoiceInterviewApi(data) {
+  return request('/interview/voice/answer', { method: 'POST', data, auth: true })
+}

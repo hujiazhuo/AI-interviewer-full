@@ -18,6 +18,18 @@
           <text :class="['chip', randomLevel === 'medium' ? 'on' : '']" @tap="randomLevel = 'medium'">中</text>
           <text :class="['chip', randomLevel === 'high' ? 'on' : '']" @tap="randomLevel = 'high'">高</text>
         </view>
+
+        <view class="voice-row">
+          <text class="cfg-title">面试模式</text>
+          <view class="voice-toggle">
+            <text :class="['voice-label', !voiceMode ? 'active' : '']">文字问答</text>
+            <text class="toggle-btn" @tap="voiceMode = !voiceMode">
+              <text :class="['toggle-knob', voiceMode ? 'on' : '']"></text>
+            </text>
+            <text :class="['voice-label', voiceMode ? 'active' : '']">语音问答</text>
+          </view>
+          <text v-if="voiceMode" class="voice-hint">🎤 开启语音面试，面试官将以语音提问</text>
+        </view>
       </view>
 
       <view v-for="item in jobs" :key="item.id || item.name" class="job" @click="choose(item.name)">
@@ -39,6 +51,7 @@ const jobs = ref([
 ])
 const questionMode = ref('balanced')
 const randomLevel = ref('high')
+const voiceMode = ref(false)
 
 onLoad(() => {
   fetchJobs()
@@ -56,9 +69,15 @@ async function fetchJobs() {
 }
 
 function choose(job) {
-  uni.navigateTo({
-    url: `/pages/interview/interview_chat?job_role=${encodeURIComponent(job)}&mode=${encodeURIComponent(questionMode.value)}&rand=${encodeURIComponent(randomLevel.value)}`,
-  })
+  if (voiceMode.value) {
+    uni.navigateTo({
+      url: `/pages/interview/interview_voice?job_role=${encodeURIComponent(job)}&mode=${encodeURIComponent(questionMode.value)}&rand=${encodeURIComponent(randomLevel.value)}`,
+    })
+  } else {
+    uni.navigateTo({
+      url: `/pages/interview/interview_chat?job_role=${encodeURIComponent(job)}&mode=${encodeURIComponent(questionMode.value)}&rand=${encodeURIComponent(randomLevel.value)}`,
+    })
+  }
 }
 </script>
 
@@ -112,9 +131,9 @@ function choose(job) {
 }
 
 .chip {
-  font-size: 21rpx;
+  font-size: 26rpx;
   color: #4e6b95;
-  padding: 8rpx 14rpx;
+  padding: 14rpx 24rpx;
   border-radius: 999rpx;
   background: #edf3ff;
   border: 1rpx solid #dce7fc;
@@ -124,6 +143,63 @@ function choose(job) {
     background: linear-gradient(135deg, #0052d9, #2b7cff);
     border-color: transparent;
   }
+}
+
+.voice-row {
+  margin-top: 16rpx;
+  padding-top: 14rpx;
+  border-top: 1rpx dashed #d8e8fc;
+}
+
+.voice-toggle {
+  display: flex;
+  align-items: center;
+  gap: 14rpx;
+  margin-top: 10rpx;
+}
+
+.voice-label {
+  font-size: 26rpx;
+  color: #9aaccc;
+  transition: color 0.2s;
+
+  &.active {
+    color: #0052d9;
+    font-weight: 600;
+  }
+}
+
+.toggle-btn {
+  width: 88rpx;
+  height: 48rpx;
+  border-radius: 999rpx;
+  background: #dce7fc;
+  border: 1rpx solid #c5d8f5;
+  display: flex;
+  align-items: center;
+  padding: 4rpx;
+  box-sizing: border-box;
+}
+
+.toggle-knob {
+  width: 40rpx;
+  height: 40rpx;
+  border-radius: 50%;
+  background: #fff;
+  box-shadow: 0 2rpx 6rpx rgba(0, 0, 0, 0.15);
+  transition: transform 0.25s;
+
+  &.on {
+    transform: translateX(40rpx);
+    background: linear-gradient(135deg, #0052d9, #2b7cff);
+  }
+}
+
+.voice-hint {
+  display: block;
+  margin-top: 8rpx;
+  font-size: 21rpx;
+  color: #5c8fd4;
 }
 
 .job {
