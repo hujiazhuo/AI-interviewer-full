@@ -54,6 +54,7 @@ USER_PROMPT = """
 候选人最新回答: {last_user_answer}
 是否模糊回答: {is_vague}
 检索到的知识库片段: {retrieved_context}
+本次面试随机种子: {random_seed}
 
 请生成"下一句面试问题"。
 
@@ -82,6 +83,7 @@ class InterviewState(TypedDict):
     trace: list[str]
     retrieval: dict[str, Any]
     next_question: str
+    random_seed: int
 
 
 def _is_vague_answer(text: str) -> bool:
@@ -607,6 +609,7 @@ async def _generate_question(state: InterviewState) -> InterviewState:
         last_user_answer=state.get("last_user_answer", ""),
         is_vague=state.get("is_vague", False),
         retrieved_context=state["retrieved_context"],
+        random_seed=state.get("random_seed", 0),
     )
     prompt_messages = [{"role": _map_role(m.type), "content": m.content} for m in messages]
 
@@ -702,6 +705,8 @@ async def start_question(
     knowledge_scope: str = "",
     asked_questions: list[str] | None = None,
 ) -> dict[str, Any]:
+    import random
+    random_seed = random.randint(100000, 999999)
     init_state: InterviewState = {
         "user_id": user_id,
         "job_role": job_role,
@@ -718,6 +723,7 @@ async def start_question(
         "trace": [],
         "retrieval": {},
         "next_question": "",
+        "random_seed": random_seed,
     }
     state = await INTERVIEW_GRAPH.ainvoke(init_state)
     return {
@@ -756,6 +762,7 @@ async def next_question(
         "trace": [],
         "retrieval": {},
         "next_question": "",
+        "random_seed": 0,
     }
     state = await INTERVIEW_GRAPH.ainvoke(state_in)
     return {

@@ -1,5 +1,7 @@
 import json
+import os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from urllib.parse import urlparse
 
 from config import BASE_PATH, SERVER_HOST, SERVER_PORT
@@ -288,6 +290,26 @@ class ApiHandler(BaseHTTPRequestHandler):
         if path in ["/", "/health"]:
             status, payload = system.health()
             self._send_json(payload, status)
+            return
+
+        # ---- 静态文件：/static/voice/*.mp3 ----
+        if path.startswith("/static/voice/"):
+            filename = path[len("/static/voice/"):]
+            voice_file = (Path(__file__).parent / "data" / "voice" / filename).resolve()
+            root_dir = (Path(__file__).parent / "data" / "voice").resolve()
+            # 安全检查：不允许路径遍历
+            if not str(voice_file).startswith(str(root_dir)) or not voice_file.exists():
+                self.send_response(404)
+                self.end_headers()
+                return
+            mime_types = {".mp3": "audio/mpeg", ".wav": "audio/wav", ".ogg": "audio/ogg", ".webm": "audio/webm"}
+            ext = voice_file.suffix.lower()
+            self.send_response(200)
+            self.send_header("Content-Type", mime_types.get(ext, "application/octet-stream"))
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.end_headers()
+            with open(voice_file, "rb") as f:
+                self.wfile.write(f.read())
             return
 
         self._send_json(err(5000, "服务端异常"), status=404)

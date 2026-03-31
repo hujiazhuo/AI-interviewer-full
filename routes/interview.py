@@ -887,91 +887,138 @@ def delete_record(user, report_id: str = "", query: str = "", body=None):
 
 
 # ==================== 语音模式接口 ====================
-# TODO: 正式上线前替换为真实的阿里云 ASR/TTS Key
-ALIYUN_ASR_KEY = os.getenv("ALIYUN_ASR_KEY", "")
-ALIYUN_TTS_KEY = os.getenv("ALIYUN_TTS_KEY", "")
-ALIYUN_TTS_APPKEY = os.getenv("ALIYUN_TTS_APPKEY", "")
+import asyncio
+import base64
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+
+from services.voice_tools import stt_from_bytes, tts_from_text
+
+_stt_executor = ThreadPoolExecutor(max_workers=2)
 
 
-def _mock_stt(audio_base64: str) -> str:
-    """
-    模拟 STT（语音转文字）。
-    后续替换为阿里云 ASR 真实调用。
-    返回用户说的文字内容。
-    """
-    # 占位：真实接入时替换为阿里云 ASR API 调用
-    # 阿里云 ASR API 参考：
-    # POST https://nls-gateway.cn-shanghai.aliyuncs.com/stream/v1/asr
-    # headers: Content-Type: audio/pcm;sample_rate=16000
-    # body: binary audio data
-    # 返回: {"result": "用户说的文字"}
-    return ""
+def _base64_to_bytes(b64: str) -> bytes:
+    """把 url-safe base64 字符串转回二进制（去掉 prefix）"""
+    if not b64:
+        return b""
+    if b64.startswith("data:"):
+        b64 = b64.split(",", 1)[1]
+    try:
+        return base64.b64decode(b64)
+    except Exception:
+        return b""
 
 
-def _mock_tts(text: str) -> str:
-    """
-    模拟 TTS（文字转语音）。
-    后续替换为阿里云 TTS 真实调用，返回音频 URL 或 base64。
-    目前返回空字符串，前端收到空 audio 时降级为纯文字播报。
-    """
-    # 占位：真实接入时替换为阿里云 TTS API 调用
-    # 阿里云 TTS API 参考：
-    # POST https://nls-gateway.cn-shanghai.aliyuncs.com/stream/v1/tts
-    # body: {"text": text, "voice": "xiaoyun", "format": "mp3", "sample_rate": 16000}
-    # 返回: binary audio
-    return ""
+async def _async_stt(audio_bytes: bytes, filename: str = "temp_audio.wav") -> str:
+    """在线程池里跑 faster-whisper，避免阻塞事件循环"""
+    loop = asyncio.get_event_loop()
+    text = await loop.run_in_executor(_stt_executor, stt_from_bytes, audio_bytes, filename)
+    return text
+
+
+def _update_session_emotion(session_id: str, emotion_data: dict):
+    """把情绪数据存入 session（供后续分析使用）"""
+    from services import store
+    session = store.get_session(session_id)
+    if not session:
+        return
+    if "emotions" not in session:
+        session["emotions"] = []
+    session["emotions"].append({**emotion_data, "ts": uuid.uuid4().hex[:12]})
+
+
+def _build_emotion_note(emotion_data: dict) -> str:
+    """根据情绪数据生成口述反馈（在 TTS 播报前插入）"""
+    tension = emotion_data.get("tension", 0.0)
+    smile = emotion_data.get("smile", 0.0)
+    notes = []
+    if tension > 0.7:
+        notes.append("你看起来有点紧张，深呼吸，慢慢说就好。")
+    elif tension > 0.4:
+        notes.append("保持放松，你回答得很好。")
+    if smile > 0.5:
+        notes.append("不错的笑容，继续加油。")
+    return " ".join(notes)
 
 
 def voice_start(user, body):
     """
-    启动语音模式面试，复用文字版 start 逻辑，
-    额外返回 question_audio（Mock TTS 音频）。
+    启动语音模式面试：复用 start()，生成欢迎语 + 第一题 TTS。
     """
-    # 复用现有 start 逻辑，只在返回字段上追加 audio
     status, payload = start(user, body)
     if status != 200:
         return status, payload
 
-    question_text = payload.get("question") or payload.get("firstQuestion") or ""
-    audio_url = _mock_tts(question_text)
+    data = payload.get("data", {})  # 提取内层数据
+    session_id = data.get("sessionId") or data.get("session_id") or ""
+    question_text = data.get("question") or data.get("firstQuestion") or ""
 
-    payload["question_audio"] = audio_url  # 空字符串表示暂无音频，前端降级纯文字
+    # 生成欢迎语 TTS（语速稍慢）
+    welcome = "好的，我们开始语音面试。请点击下方按钮开始说话，说完后再次点击结束。"
+    welcome_url = asyncio.run(tts_from_text(welcome, speed=0.95, filename=f"voice_{uuid.uuid4().hex[:12]}.mp3"))
+
+    # 生成第一题 TTS
+    question_url = ""
+    if question_text:
+        question_url = asyncio.run(tts_from_text(question_text, speed=1.0, filename=f"voice_{uuid.uuid4().hex[:12]}.mp3"))
+
+    data["welcome_audio"] = welcome_url
+    data["question_audio"] = question_url
     return status, payload
 
 
 def voice_answer(user, body):
     """
-    接收用户语音，STT → LLM 处理 → TTS 播报 → 返回下一题文字+音频。
-    复用文字版 answer 逻辑，输入输出加语音转换层。
+    接收用户语音：STT → LLM → TTS + 情绪数据 → 返回
     """
     session_id = (body.get("sessionId") or body.get("session_id") or "").strip()
     audio_base64 = (body.get("audio_base64") or body.get("audio") or "").strip()
+    emotion_data = body.get("emotion", {})  # {tension, smile, ...}
 
     # STT：语音转文字
-    voice_text = _mock_stt(audio_base64) if audio_base64 else ""
-
-    # 复用文字版 answer 逻辑
-    body_for_text = dict(body)
-    if voice_text:
-        body_for_text["answer"] = voice_text
+    if audio_base64:
+        audio_bytes = _base64_to_bytes(audio_base64)
+        voice_text = asyncio.run(_async_stt(audio_bytes))
     else:
-        body_for_text["answer"] = body.get("answer_text") or body.get("text") or "（未识别到语音）"
+        voice_text = ""
+
+    # 记录情绪
+    if session_id and emotion_data:
+        _update_session_emotion(session_id, emotion_data)
+
+    # 复用文字版 answer
+    body_for_text = dict(body)
+    body_for_text["answer"] = voice_text if voice_text else body.get("answer_text") or body.get("text") or "（未识别到语音）"
 
     status, payload = answer(user, body_for_text)
     if status != 200:
         return status, payload
 
-    # TTS：把面试官的回复转成语音
+    data = payload.get("data", {})  # 提取内层数据
+
+    # 提取回复文字
     reply_text = (
-        payload.get("nextQuestion")
-        or payload.get("question")
-        or payload.get("review")
-        or payload.get("message")
+        data.get("nextQuestion")
+        or data.get("question")
+        or data.get("review")
+        or data.get("message")
         or ""
     )
-    audio_url = _mock_tts(reply_text)
+
+    # 口述反馈（根据情绪插入提示语）
+    emotion_note = _build_emotion_note(emotion_data) if emotion_data else ""
+    full_speak = (emotion_note + " " + reply_text).strip()
+
+    # 自适应语速：回复短→稍快，长→正常
+    speed = 1.1 if len(reply_text) < 30 else 1.0
+
+    # TTS
+    filename = f"voice_{uuid.uuid4().hex[:12]}.mp3"
+    audio_url = asyncio.run(tts_from_text(full_speak, speed=speed, filename=filename))
+
     payload["reply_audio"] = audio_url
     payload["reply_text"] = reply_text
-    payload["voice_text"] = voice_text  # 回传识别出的用户文字，方便调试
+    payload["voice_text"] = voice_text
+    payload["emotion_note"] = emotion_note  # 前端可用于字幕提示
 
     return status, payload
