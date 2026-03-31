@@ -35,20 +35,15 @@
 
     <!-- ===== 底部：用户区域 ===== -->
     <view class="bottom-area">
-      <!-- 用户摄像头占位 -->
-      <view class="camera-wrap">
-        <image
-          v-if="cameraFrame"
-          class="camera-frame"
-          :src="cameraFrame"
-          mode="aspectFill"
-        />
-        <view v-else class="camera-placeholder">
-          <text class="cam-icon">📷</text>
-          <text class="cam-hint">摄像头待开启</text>
-        </view>
+      <!-- TODO: 摄像头浮窗（后续接入） -->
+      <!-- <view class="camera-floating" :class="{ minimized: cameraMinimized }" @tap="toggleCameraMinimize">
+        <video v-if="cameraActive && !cameraMinimized" ref="cameraElement" class="camera-video" :autoplay="true" :muted="true" playsinline />
+        <canvas v-else ref="cameraCanvas" class="camera-canvas" />
+        <image v-if="cameraFrame && cameraMinimized" class="camera-thumb" :src="cameraFrame" mode="aspectFill" />
+        <view v-else-if="!cameraActive" class="camera-placeholder"><text class="cam-icon">📷</text></view>
         <view class="camera-wave" :class="{ recording: isRecording }"></view>
-      </view>
+        <text class="cam-minimize-hint">{{ cameraMinimized ? '⬆' : '⬇' }}</text>
+      </view> -->
 
       <!-- 语音录制控制区 -->
       <view class="voice-panel">
@@ -56,6 +51,16 @@
         <view v-if="recognizedText" class="recognized-wrap">
           <text class="recognized-label">识别内容：</text>
           <text class="recognized-text">{{ recognizedText }}</text>
+        </view>
+
+        <!-- 实时字幕（AI 回复） -->
+        <view v-if="liveCaption" class="caption-wrap">
+          <text class="caption-text">{{ liveCaption }}</text>
+        </view>
+
+        <!-- 情绪提示（紧张/微笑安抚语） -->
+        <view v-if="showEmotionNote" class="emotion-note">
+          <text class="emotion-note-text">{{ showEmotionNote }}</text>
         </view>
 
         <!-- 录制状态 -->
@@ -67,17 +72,27 @@
 
         <!-- 录音按钮组 -->
         <view class="record-actions">
-          <!-- 主录制按钮 -->
-          <view class="mic-btn" :class="{ recording: isRecording }" @tap="toggleRecording">
-            <text class="mic-icon">{{ isRecording ? '⏹' : '🎤' }}</text>
+          <!-- 主录制按钮（Wave Ball） -->
+          <view class="mic-wave-wrap" :class="{ recording: isRecording }" @tap="toggleRecording">
+            <view class="wave w1"></view>
+            <view class="wave w2"></view>
+            <view class="wave w3"></view>
+            <view class="mic-btn" :class="{ recording: isRecording }">
+              <text class="mic-icon">{{ isRecording ? '⏹' : '🎤' }}</text>
+            </view>
           </view>
 
-          <!-- 完成按钮（防误触） -->
-          <button
-            class="done-btn"
-            :disabled="!hasRecorded || thinking || isRecording"
-            @tap="submitVoiceAnswer"
-          >完成回答</button>
+          <!-- 完成按钮（显示录音完成状态） -->
+          <view class="done-status">
+            <button
+              v-if="!isRecording && hasRecorded"
+              class="done-btn"
+              :disabled="thinking"
+              @tap="submitVoiceAnswer"
+            >提交回答</button>
+            <text v-else-if="isRecording" class="tap-hint">点击结束说话</text>
+            <text v-else class="tap-hint">点击开始说话</text>
+          </view>
         </view>
 
         <!-- 结束面试 -->
@@ -107,7 +122,7 @@
 </template>
 
 <script setup>
-import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
+import { nextTick, onMounted, onUnmounted, ref } from 'vue'
 import { onLoad } from '@dcloudio/uni-app'
 import {
   analyzeInterviewApi,
@@ -135,15 +150,22 @@ const reportLoading = ref(false)
 const isRecording = ref(false)
 const hasRecorded = ref(false)
 const audioBlob = ref(null)
-const audioRecorder = ref(null)
 const isPlaying = ref(false)
 const audioPlayer = ref(null)
 
 // ===== 头像 =====
 const avatarSrc = ref('')
 
-// ===== 摄像头（占位）=====
+// ===== 摄像头（浮窗）=====
 const cameraFrame = ref('')
+const cameraMinimized = ref(false)
+
+// ===== 情绪状态 =====
+const emotionHistory = ref([])  // [{tension, smile, ts}]
+const showEmotionNote = ref('')
+
+// ===== 实时字幕 =====
+const liveCaption = ref('')
 
 // ===== 决策状态 =====
 const awaitChoice = ref(false)
@@ -159,11 +181,12 @@ function onAvatarError() {
 // ===== 语音录制（Web API）=====
 let mediaRecorder = null
 let audioChunks = []
+let localStream = null  // 保留 stream 引用，停止时再释放
 
 async function initRecorder() {
   try {
-    const stream = await navigator.mediaDevices.getUserMedia({ audio: true })
-    mediaRecorder = new MediaRecorder(stream, { mimeType: 'audio/webm;codecs=opus' })
+    localStream = await navigator.mediaDevices.getUserMedia({ audio: true })
+    mediaRecorder = new MediaRecorder(localStream, { mimeType: 'audio/webm;codecs=opus' })
     audioChunks = []
 
     mediaRecorder.ondataavailable = (e) => {
@@ -176,8 +199,6 @@ async function initRecorder() {
       const blob = new Blob(audioChunks, { type: 'audio/webm' })
       audioBlob.value = blob
       hasRecorded.value = true
-      // 自动转 base64 方便提交
-      stream.getTracks().forEach((t) => t.stop())
     }
   } catch (err) {
     console.warn('[voice] 麦克风授权失败:', err)
@@ -193,10 +214,10 @@ function toggleRecording() {
   }
 }
 
-function startRecording() {
+async function startRecording() {
   if (!mediaRecorder) {
-    initRecorder()
-    return
+    await initRecorder()
+    if (!mediaRecorder) return  // 权限被拒
   }
   audioChunks = []
   hasRecorded.value = false
@@ -209,7 +230,34 @@ function stopRecording() {
   if (mediaRecorder && isRecording.value) {
     mediaRecorder.stop()
     isRecording.value = false
+    // 释放麦克风
+    if (localStream) {
+      localStream.getTracks().forEach((t) => t.stop())
+      localStream = null
+    }
   }
+}
+
+// ===== 情绪检测（占位）=====
+function detectEmotion() {
+  // 简易占位：实际接入时替换为 face-api.js / 百度 AI 等情绪识别
+  // 这里模拟每 5s 随机一次 tension/smile
+  const tension = Math.random() * 0.3
+  const smile = Math.random() * 0.4
+  const entry = { tension, smile, ts: Date.now() }
+  emotionHistory.value.push(entry)
+  if (emotionHistory.value.length > 20) {
+    emotionHistory.value.shift()
+  }
+  // 计算最近一次紧张度，显示提示
+  if (entry.tension > 0.5) {
+    showEmotionNote.value = '你看起来有点紧张，深呼吸~'
+  } else if (entry.smile > 0.4) {
+    showEmotionNote.value = '保持微笑，你表现得很好！'
+  } else {
+    showEmotionNote.value = ''
+  }
+  return entry
 }
 
 // ===== 语音播放（TTS 音频）=====
@@ -239,6 +287,24 @@ async function playQuestionAudio() {
   }
 }
 
+async function autoPlayAudio(url) {
+  if (!url) return
+  try {
+    const audio = new Audio(url)
+    audioPlayer.value = audio
+    audio.onended = () => {
+      isPlaying.value = false
+    }
+    audio.onerror = () => {
+      isPlaying.value = false
+    }
+    await audio.play()
+    isPlaying.value = true
+  } catch (err) {
+    console.warn('[voice] 自动播放失败:', err)
+  }
+}
+
 // ===== Base64 转换 =====
 // 将 Blob 转为 base64 字符串
 function blobToBase64(blob) {
@@ -262,6 +328,9 @@ async function submitVoiceAnswer() {
   try {
     const base64Audio = await blobToBase64(audioBlob.value)
 
+    // 取最新情绪数据
+    const latestEmotion = emotionHistory.value[emotionHistory.value.length - 1] || {}
+
     const data = await answerVoiceInterviewApi({
       sessionId: sessionId.value,
       job_role: jobRole.value,
@@ -270,10 +339,14 @@ async function submitVoiceAnswer() {
       question_policy: buildQuestionPolicy(),
       knowledge_scope: getKnowledgeScope(),
       asked_questions: getAskedQuestions(),
+      emotion: latestEmotion,
     })
 
-    // 显示识别出的用户语音
+    // 显示识别出的用户语音 & 情绪提示
     recognizedText.value = data?.voice_text || ''
+    if (data?.emotion_note) {
+      showEmotionNote.value = data.emotion_note
+    }
 
     // 处理回复
     handleReply(data)
@@ -328,6 +401,11 @@ function handleReply(data) {
   currentQuestion.value = nextQ
   currentAudioUrl.value = data?.reply_audio || ''
 
+  // 自动播放 AI 回复音频（仅在语音模式下）
+  if (data?.reply_audio) {
+    nextTick(() => autoPlayAudio(data.reply_audio))
+  }
+
   if (data?.finished || data?.is_finished) {
     isFinished.value = true
   }
@@ -338,8 +416,6 @@ async function submitDecision(decision) {
   if (decisionLoading.value || !sessionId.value) return
   decisionLoading.value = true
   awaitChoice.value = false
-
-  const label = decision === 'continue' ? '继续问答' : '结束面试'
 
   try {
     const data = await submitInterviewDecisionApi({
@@ -393,14 +469,37 @@ async function startInterview() {
 
     const firstQ = data?.question || data?.firstQuestion || `你好，欢迎参加 ${jobRole.value} 模拟面试。请先做一个简短自我介绍。`
     currentQuestion.value = firstQ
-    currentAudioUrl.value = data?.question_audio || ''
+    currentAudioUrl.value = data?.question_audio || data?.welcome_audio || ''
 
-    // 初始化录音
-    initRecorder()
+    // 顺序播放：欢迎语 → 第一题
+    if (data?.welcome_audio) {
+      nextTick(() => {
+        const welcomeAud = new Audio(data.welcome_audio)
+        welcomeAud.onended = () => {
+          if (data.question_audio) {
+            autoPlayAudio(data.question_audio)
+          }
+        }
+        welcomeAud.onerror = () => {
+          // 欢迎音频失败则直接播第一题
+          if (data.question_audio) autoPlayAudio(data.question_audio)
+        }
+        welcomeAud.play().catch(() => {
+          if (data.question_audio) autoPlayAudio(data.question_audio)
+        })
+      })
+    } else if (data?.question_audio) {
+      nextTick(() => autoPlayAudio(data.question_audio))
+    }
+
+    // 初始化录音 & 摄像头（延迟到用户点击录音按钮时，避免页面加载时权限申请被拒）
+    // 摄像头可由用户点击浮窗时再初始化
+    // 启动情绪检测定时（模拟数据）
+    setInterval(() => { detectEmotion() }, 5000)
   } catch (error) {
     currentQuestion.value = `你好，欢迎参加 ${jobRole.value} 模拟面试。请先做一个简短自我介绍。`
     uni.showToast({ title: '已进入本地模拟模式', icon: 'none' })
-    initRecorder()
+    setInterval(() => { detectEmotion() }, 5000)
   } finally {
     thinking.value = false
   }
@@ -507,6 +606,7 @@ onUnmounted(() => {
   audioPlayer.value?.pause()
   mediaRecorder?.state === 'recording' && mediaRecorder.stop()
   mediaRecorder?.stream?.getTracks().forEach((t) => t.stop())
+  stopCamera()
 })
 
 function handleGlobalKeydown(e) {
@@ -665,9 +765,40 @@ function handleGlobalKeydown(e) {
   background: #0d1520;
 }
 
-.camera-frame {
+/* ===== 摄像头浮窗 ===== */
+.camera-floating {
+  width: 200rpx;
+  height: 280rpx;
+  border-radius: 16rpx;
+  border: 2rpx solid rgba(92, 122, 176, 0.4);
+  overflow: hidden;
+  position: relative;
+  flex-shrink: 0;
+  background: #0d1520;
+  transition: all 0.3s;
+
+  &.minimized {
+    width: 100rpx;
+    height: 100rpx;
+    border-radius: 50%;
+    border: 2rpx solid rgba(92, 122, 176, 0.5);
+  }
+}
+
+.camera-video {
   width: 100%;
   height: 100%;
+  object-fit: cover;
+}
+
+.camera-canvas {
+  display: none;
+}
+
+.camera-thumb {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
 }
 
 .camera-placeholder {
@@ -677,16 +808,24 @@ function handleGlobalKeydown(e) {
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 10rpx;
+  gap: 8rpx;
 }
 
 .cam-icon {
-  font-size: 60rpx;
+  font-size: 48rpx;
 }
 
 .cam-hint {
-  font-size: 20rpx;
+  font-size: 18rpx;
   color: #4f627f;
+}
+
+.cam-minimize-hint {
+  position: absolute;
+  bottom: 6rpx;
+  right: 8rpx;
+  font-size: 18rpx;
+  color: rgba(180, 200, 230, 0.6);
 }
 
 .camera-wave {
@@ -708,16 +847,52 @@ function handleGlobalKeydown(e) {
   50% { opacity: 1; }
 }
 
+/* ===== 语音面板 ===== */
 .voice-panel {
   flex: 1;
   display: flex;
   flex-direction: column;
-  gap: 16rpx;
+  gap: 12rpx;
   min-width: 0;
 }
 
 .recognized-wrap {
   background: rgba(42, 59, 92, 0.5);
+  border: 1rpx solid rgba(111, 139, 196, 0.25);
+  border-radius: 12rpx;
+  padding: 10rpx 14rpx;
+}
+
+/* ===== 实时字幕 ===== */
+.caption-wrap {
+  background: rgba(30, 40, 70, 0.6);
+  border: 1rpx solid rgba(100, 150, 255, 0.2);
+  border-radius: 10rpx;
+  padding: 8rpx 14rpx;
+}
+
+.caption-text {
+  font-size: 23rpx;
+  color: #a8c8ff;
+  line-height: 1.5;
+  font-style: italic;
+}
+
+/* ===== 情绪提示 ===== */
+.emotion-note {
+  background: rgba(80, 160, 255, 0.12);
+  border: 1rpx solid rgba(80, 160, 255, 0.25);
+  border-radius: 10rpx;
+  padding: 8rpx 14rpx;
+}
+
+.emotion-note-text {
+  font-size: 22rpx;
+  color: #a8d4ff;
+  line-height: 1.5;
+}
+
+.recognized-wrap {
   border: 1rpx solid rgba(111, 139, 196, 0.25);
   border-radius: 12rpx;
   padding: 12rpx 16rpx;
@@ -765,8 +940,51 @@ function handleGlobalKeydown(e) {
 .record-actions {
   display: flex;
   align-items: center;
-  gap: 20rpx;
+  gap: 24rpx;
   justify-content: center;
+}
+
+.mic-wave-wrap {
+  position: relative;
+  width: 120rpx;
+  height: 120rpx;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+
+  &.recording .wave {
+    opacity: 1;
+    animation: wave-expand 1.2s infinite;
+  }
+
+  &.recording .w1 { animation-delay: 0s; }
+  &.recording .w2 { animation-delay: 0.2s; }
+  &.recording .w3 { animation-delay: 0.4s; }
+}
+
+.wave {
+  position: absolute;
+  border-radius: 50%;
+  border: 3rpx solid #2b7cff;
+  opacity: 0;
+  transition: opacity 0.2s;
+}
+
+.w1 { width: 120rpx; height: 120rpx; }
+.w2 { width: 120rpx; height: 120rpx; }
+.w3 { width: 120rpx; height: 120rpx; }
+
+@keyframes wave-expand {
+  0% {
+    transform: scale(1);
+    opacity: 0.8;
+    border-color: #2b7cff;
+  }
+  100% {
+    transform: scale(1.8);
+    opacity: 0;
+    border-color: rgba(43, 127, 255, 0.3);
+  }
 }
 
 .mic-btn {
@@ -779,6 +997,8 @@ function handleGlobalKeydown(e) {
   align-items: center;
   justify-content: center;
   box-shadow: 0 6rpx 20rpx rgba(0, 82, 217, 0.4);
+  position: relative;
+  z-index: 2;
   transition: transform 0.15s, background 0.15s;
 
   &:active {
@@ -788,17 +1008,25 @@ function handleGlobalKeydown(e) {
   &.recording {
     background: linear-gradient(135deg, #d90020, #ff4060);
     box-shadow: 0 6rpx 20rpx rgba(217, 0, 32, 0.4);
-    animation: mic-pulse 1s infinite;
   }
-}
-
-@keyframes mic-pulse {
-  0%, 100% { box-shadow: 0 6rpx 20rpx rgba(217, 0, 32, 0.4); }
-  50% { box-shadow: 0 6rpx 40rpx rgba(217, 0, 32, 0.7); }
 }
 
 .mic-icon {
   font-size: 52rpx;
+}
+
+.done-status {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10rpx;
+}
+
+.tap-hint {
+  font-size: 22rpx;
+  color: #8ea2c8;
+  text-align: center;
+  max-width: 160rpx;
 }
 
 .done-btn {
